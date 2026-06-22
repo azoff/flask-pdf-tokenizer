@@ -237,6 +237,11 @@ def reference(key: str):
 HEAVY_LOCK_KEY = "pdf:heavy-lock"
 HEAVY_LOCK_TTL = int(os.getenv("PDF_HEAVY_LOCK_TTL", "900"))
 
+# Content cache entries carry no LRU eviction when sharing the BullMQ Redis
+# (that instance runs noeviction so queue jobs are never evicted). A per-key
+# TTL keeps the cache self-bounding via expiry instead. Default 24h.
+PDF_CACHE_TTL = int(os.getenv("PDF_CACHE_TTL", "86400"))
+
 
 def background_request(req: T,
                        background_tasks: BackgroundTasks,
@@ -440,7 +445,7 @@ def make_referenced_response(seed: str, kwargs: dict[str, Any] | Response) -> Re
     key = make_reference_key(seed)
     logging.info(
         f"Caching {len(kwargs_dict['content'])} byte response under {key} for {seed}...")
-    cache.set(key, base64.b64encode(pickle.dumps(kwargs_dict)))
+    cache.set(key, base64.b64encode(pickle.dumps(kwargs_dict)), ex=PDF_CACHE_TTL)
     return dict(key=key)
 
 
@@ -499,7 +504,7 @@ def generate_pdf_from_docsend_url(url: str,
             }
             logging.info(
                 f"Downloaded {url} to PDF, caching {len(content)} bytes under {cache_key}.")
-            cache.set(cache_key, base64.b64encode(pickle.dumps(dict(content=content, headers=headers))))
+            cache.set(cache_key, base64.b64encode(pickle.dumps(dict(content=content, headers=headers))), ex=PDF_CACHE_TTL)
             return dict(content=content, headers=headers)
 
 
@@ -540,7 +545,7 @@ def convert_xlsx_to_json(url: str):
                       headers={'Content-Type': 'application/json'})
         logging.info(
             f"Converted {url} to JSON, caching {len(kwargs['content'])} bytes under {cache_key}.")
-        cache.set(cache_key, base64.b64encode(pickle.dumps(kwargs)))
+        cache.set(cache_key, base64.b64encode(pickle.dumps(kwargs)), ex=PDF_CACHE_TTL)
         return kwargs
 
 
@@ -560,7 +565,7 @@ def convert_docx_to_txt(url: str):
                           headers={'Content-Type': 'text/plain'})
             logging.info(
                 f"Converted {url} to text, caching {len(kwargs['content'])} bytes under {cache_key}.")
-            cache.set(cache_key, base64.b64encode(pickle.dumps(kwargs)))
+            cache.set(cache_key, base64.b64encode(pickle.dumps(kwargs)), ex=PDF_CACHE_TTL)
             return kwargs
 
 
@@ -601,7 +606,7 @@ def ocr_searchable_pdf(url: str) -> dict[str, Any]:
         logging.info(
             f"OCR complete, caching {len(kwargs['content'])} bytes under {cache_key}."
         )
-        cache.set(cache_key, base64.b64encode(pickle.dumps(kwargs)))
+        cache.set(cache_key, base64.b64encode(pickle.dumps(kwargs)), ex=PDF_CACHE_TTL)
         return kwargs
 
 
@@ -675,7 +680,7 @@ def download_pdf_and_extract_text(url: str, extra_context: str = '') -> str:
 
     logging.info(
         f"Extracted {len(_text_agg)} characters from {url}, caching under {cache_key}.")
-    cache.set(cache_key, _text_agg)
+    cache.set(cache_key, _text_agg, ex=PDF_CACHE_TTL)
     return _text_agg
 
 
@@ -786,5 +791,5 @@ def pptx2pdf_sync(req: PptxRequest):
     logging.info(
         f"Converted {req.url} to PDF, caching {len(kwargs['content'])} bytes under {cache_key}."
     )
-    cache.set(cache_key, base64.b64encode(pickle.dumps(kwargs)))
+    cache.set(cache_key, base64.b64encode(pickle.dumps(kwargs)), ex=PDF_CACHE_TTL)
     return make_referenced_response(req.reference, kwargs)
