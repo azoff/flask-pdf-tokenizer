@@ -684,6 +684,61 @@ def download_pdf_and_extract_text(url: str, extra_context: str = '') -> str:
     return _text_agg
 
 
+# Image inlining bounds. wkhtmltopdf hangs on unreachable image URLs (see
+# https://github.com/wkhtmltopdf/wkhtmltopdf/issues/4408), so no remote URL may
+# survive into its input: every <img> is either inlined as a data: URI here or
+# stripped. The caps keep a pathological page from ballooning the render.
+INLINE_IMAGE_TIMEOUT_S = int(os.getenv('INLINE_IMAGE_TIMEOUT_S', '10'))
+INLINE_IMAGE_MAX_BYTES = int(os.getenv('INLINE_IMAGE_MAX_BYTES', str(5 * 1024 * 1024)))
+INLINE_IMAGE_TOTAL_MAX_BYTES = int(os.getenv('INLINE_IMAGE_TOTAL_MAX_BYTES', str(20 * 1024 * 1024)))
+
+_img_tag_re = re.compile(r'<img\b[^>]*>', re.IGNORECASE)
+_img_src_re = re.compile(r'''\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>'"]+))''', re.IGNORECASE)
+_img_srcset_re = re.compile(r'''\bsrcset\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>'"]+)''', re.IGNORECASE)
+
+
+def inline_images(html: str) -> str:
+    budget = INLINE_IMAGE_TOTAL_MAX_BYTES
+
+    def replace(match: re.Match) -> str:
+        nonlocal budget
+        tag = match.group(0)
+        src_match = _img_src_re.search(tag)
+        src = next((g for g in src_match.groups() if g is not None), '') if src_match else ''
+        # Already inlined by the client (the escape hatch for auth/time-gated
+        # URLs the server can't fetch): pass through untouched.
+        if src.startswith('data:'):
+            return tag
+        if not src.lower().startswith(('http://', 'https://')):
+            logging.warning(f"Stripping <img> with non-fetchable src {src[:200]!r}")
+            return ''
+        try:
+            response = requests.get(src, timeout=INLINE_IMAGE_TIMEOUT_S)
+            response.raise_for_status()
+        except requests.RequestException as e:
+            logging.warning(f"Stripping <img>: fetch of {src[:200]} failed: {e}")
+            return ''
+        content_type = response.headers.get('content-type', '').split(';')[0].strip().lower()
+        if not content_type.startswith('image/'):
+            logging.warning(f"Stripping <img>: {src[:200]} returned non-image content type {content_type!r}")
+            return ''
+        if len(response.content) > INLINE_IMAGE_MAX_BYTES:
+            logging.warning(f"Stripping <img>: {src[:200]} is {len(response.content)} bytes, "
+                            f"over the {INLINE_IMAGE_MAX_BYTES}-byte per-image cap")
+            return ''
+        if len(response.content) > budget:
+            logging.warning(f"Stripping <img>: {src[:200]} would exceed the "
+                            f"{INLINE_IMAGE_TOTAL_MAX_BYTES}-byte total inlining cap")
+            return ''
+        budget -= len(response.content)
+        data_uri = f"data:{content_type};base64,{base64.b64encode(response.content).decode()}"
+        # srcset can carry more remote URLs; drop it so wkhtmltopdf never sees one.
+        tag = _img_srcset_re.sub('', tag)
+        return tag.replace(src_match.group(0), f'src="{data_uri}"', 1)  # type: ignore[union-attr]
+
+    return _img_tag_re.sub(replace, html)
+
+
 def clean_html(html: str) -> str:
     # Add proper HTML header with charset declaration
     if "<head>" not in html:
@@ -704,9 +759,10 @@ def clean_html(html: str) -> str:
         # If there's already a head tag, just ensure charset is set
         if "charset" not in html:
             html = html.replace("<head>", '<head>\n    <meta charset="UTF-8">')
-    # remove all image tags
+    # Inline every <img> as a data: URI (or strip it on any failure) so
+    # wkhtmltopdf never dereferences a remote URL.
     # see: https://github.com/wkhtmltopdf/wkhtmltopdf/issues/4408
-    html = re.sub(r'<img[^>]*>', '', html)
+    html = inline_images(html)
     return html
 
 

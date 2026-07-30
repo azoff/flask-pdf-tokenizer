@@ -16,7 +16,7 @@ class FakeCache:
     def __init__(self):
         self.store = {}
 
-    def set(self, k, v):
+    def set(self, k, v, ex=None):
         # main.py's redis client uses decode_responses=True, so stored bytes
         # come back as str. Mirror that so get() returns the right type.
         self.store[k] = v.decode() if isinstance(v, (bytes, bytearray)) else v
